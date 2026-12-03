@@ -1,9 +1,11 @@
 /**
  * OmniFlow Shared Core Types & Interfaces
- * Channel-agnostic data transfer objects (DTOs) and domain models.
+ * Channel-agnostic data transfer objects (DTOs), domain models, and ChannelAdapter contract.
  */
 
 export type ChannelType = 'whatsapp' | 'instagram' | 'messenger';
+
+export type ChannelLoginType = 'instagram_login' | 'facebook_login';
 
 export type MessageDirection = 'inbound' | 'outbound';
 
@@ -54,6 +56,23 @@ export interface NormalizedInboundEvent {
 }
 
 /**
+ * Normalized Delivery / Read Status Event DTO produced by channel adapters.
+ */
+export interface NormalizedStatusEvent {
+  channelType: ChannelType;
+  channelAccountId: string;
+  dedupeKey: string;
+  providerMessageId?: string;
+  watermarkMs?: number;
+  recipientId?: string;
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  timestampUtc: string;
+  errorCode?: number;
+  errorDetails?: string;
+  rawSummary: Record<string, unknown>;
+}
+
+/**
  * Normalized Outbound Message Request DTO dispatched to channel adapters.
  */
 export interface NormalizedOutboundMessage {
@@ -66,7 +85,42 @@ export interface NormalizedOutboundMessage {
   templateName?: string;
   templateLanguage?: string;
   templateParams?: string[];
+  templateComponents?: unknown[];
+  useHumanAgentTag?: boolean;
   conversationId: string;
+}
+
+export interface ChannelSendCredentials {
+  accessToken: string;
+  graphApiVersion?: string;
+  loginType?: ChannelLoginType;
+  pageId?: string | null;
+  fetchFn?: typeof fetch;
+}
+
+export interface ChannelSendResult {
+  success: boolean;
+  messageId?: string;
+  errorCode?: number;
+  errorMessage?: string;
+  retryable?: boolean;
+}
+
+export interface ChannelErrorMapping {
+  code?: number;
+  message: string;
+  retryable: boolean;
+}
+
+/**
+ * Unified ChannelAdapter contract implemented by WhatsApp, Instagram, and Messenger.
+ */
+export interface ChannelAdapter {
+  readonly channelType: ChannelType;
+  parseWebhook(rawPayload: unknown): NormalizedInboundEvent[];
+  parseStatusEvents?(rawPayload: unknown): NormalizedStatusEvent[];
+  send(message: NormalizedOutboundMessage, credentials: ChannelSendCredentials): Promise<ChannelSendResult>;
+  mapError(err: unknown): ChannelErrorMapping;
 }
 
 /**

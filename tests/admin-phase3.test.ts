@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { D1Database } from '@cloudflare/workers-types';
 import { honoApp } from '../apps/api/src/index.ts';
-import { encryptAesGcm } from '../apps/api/src/services/crypto.ts';
+import { encryptAesGcm, hashPassphrase, hashSessionToken } from '../apps/api/src/services/crypto.ts';
 
 function createTestD1(db: DatabaseSync): D1Database {
   return {
@@ -51,27 +51,35 @@ function createTestD1(db: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
-const ADMIN_PASSWORD = 'test-admin-pass-123';
 const ENCRYPTION_KEY = Buffer.from(new Uint8Array(32).fill(7)).toString('base64');
+const LOOKUP_HASH_SECRET = 'a'.repeat(64);
+const SESSION_TOKEN = 'test_session_token_for_phase3_001';
 
 function env(db: DatabaseSync, overrides: Record<string, any> = {}) {
   return {
     DB: createTestD1(db),
-    ADMIN_PASSWORD,
     ENCRYPTION_KEY,
-    LOOKUP_HASH_SECRET: 'a'.repeat(64),
+    LOOKUP_HASH_SECRET,
     ...overrides
   };
 }
 
 async function get(path: string, db: DatabaseSync, overrides: Record<string, any> = {}) {
-  return honoApp.request(path, { method: 'GET', headers: { 'X-Admin-Password': ADMIN_PASSWORD } }, env(db, overrides));
+  return honoApp.request(
+    path,
+    { method: 'GET', headers: { Cookie: `omniflow_session=${SESSION_TOKEN}` } },
+    env(db, overrides)
+  );
 }
 
 async function send(path: string, method: string, body: any, db: DatabaseSync, overrides: Record<string, any> = {}) {
   const init: any = {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Password': ADMIN_PASSWORD }
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: `omniflow_session=${SESSION_TOKEN}`,
+      'X-OmniFlow-CSRF': '1'
+    }
   };
   if (method !== 'GET' && body !== null && body !== undefined) {
     init.body = JSON.stringify(body);
@@ -82,13 +90,27 @@ async function send(path: string, method: string, body: any, db: DatabaseSync, o
 describe('Phase 3 Dashboard Backend Tests', () => {
   let db: DatabaseSync;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     db = new DatabaseSync(':memory:');
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0001_initial_schema.sql'), 'utf-8'));
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0002_tenant_settings.sql'), 'utf-8'));
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0003_automation_settings.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0004_auth_sessions.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0005_app_credentials.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0006_channel_and_inbox_columns.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0007_channels_human_agent_and_idempotency.sql'), 'utf-8'));
 
     db.prepare("INSERT INTO tenants (id, name, slug) VALUES ('ten_admin', 'Admin Tenant', 'admin-t')").run();
+    const pwHash = await hashPassphrase('owner-passphrase-123');
+    db.prepare(`
+      INSERT INTO users (id, tenant_id, email, name, role, password_hash)
+      VALUES ('usr_owner', 'ten_admin', 'owner@test.local', 'Owner', 'owner', ?)
+    `).run(pwHash);
+    const tokenHash = await hashSessionToken(SESSION_TOKEN, LOOKUP_HASH_SECRET);
+    db.prepare(`
+      INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at)
+      VALUES ('ses_1', 'ten_admin', 'usr_owner', ?, '2099-01-01T00:00:00.000Z')
+    `).run(tokenHash);
     db.prepare(`
       INSERT INTO tenant_settings (tenant_id, automation_mode, dry_run, allowlist_json, default_language, handover_timeout_minutes, business_hours_json)
       VALUES ('ten_admin', 'test', 1, '["919999888877"]', 'ml', 30, '{"startHour":9,"endHour":18,"timezone":"Asia/Kolkata"}')
@@ -292,7 +314,7 @@ describe('Phase 3 Dashboard Backend Tests', () => {
       const json: any = await res.json();
       assert.equal(json.webhooks.whatsapp, 'http://localhost/api/v1/webhooks/whatsapp');
       assert.equal(json.webhooks.instagram, 'http://localhost/api/v1/webhooks/instagram');
-      assert.equal(json.webhooks.messenger, 'http://localhost/api/v1/webhooks/facebook');
+      assert.equal(json.webhooks.messenger, 'http://localhost/api/v1/webhooks/messenger');
       assert.equal(json.verifyTokenConfigured, false);
       assert.equal(json.appSecretConfigured, false);
     });

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { D1Database } from '@cloudflare/workers-types';
 import { honoApp } from '../apps/api/src/index.ts';
+import { clearAppCredentialsCache } from '../apps/api/src/services/credentials.ts';
 
 function createTestD1(db: DatabaseSync): D1Database {
   return {
@@ -73,13 +74,22 @@ describe('WhatsApp Webhook Ingestion Tests', () => {
   const lookupSecret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
   beforeEach(() => {
+    clearAppCredentialsCache();
     db = new DatabaseSync(':memory:');
     const m1 = readFileSync(join(process.cwd(), 'migrations', '0001_initial_schema.sql'), 'utf-8');
     const m2 = readFileSync(join(process.cwd(), 'migrations', '0002_tenant_settings.sql'), 'utf-8');
     const m3 = readFileSync(join(process.cwd(), 'migrations', '0003_automation_settings.sql'), 'utf-8');
+    const m4 = readFileSync(join(process.cwd(), 'migrations', '0004_auth_sessions.sql'), 'utf-8');
+    const m5 = readFileSync(join(process.cwd(), 'migrations', '0005_app_credentials.sql'), 'utf-8');
+    const m6 = readFileSync(join(process.cwd(), 'migrations', '0006_channel_and_inbox_columns.sql'), 'utf-8');
+    const m7 = readFileSync(join(process.cwd(), 'migrations', '0007_channels_human_agent_and_idempotency.sql'), 'utf-8');
     db.exec(m1);
     db.exec(m2);
     db.exec(m3);
+    db.exec(m4);
+    db.exec(m5);
+    db.exec(m6);
+    db.exec(m7);
 
     // Seed tenant and channel
     db.prepare("INSERT INTO tenants (id, name, slug) VALUES ('ten_01', 'Test Business', 'test-biz')").run();

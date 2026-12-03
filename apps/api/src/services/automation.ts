@@ -92,7 +92,14 @@ export function isWithinBusinessHours(
     let localHour = hourPart ? parseInt(hourPart.value, 10) : messageDate.getUTCHours();
     if (localHour === 24) localHour = 0; // Some engines format midnight as 24
 
-    return localHour >= config.startHour && localHour < config.endHour;
+    if (config.startHour === config.endHour) {
+      return true;
+    }
+    if (config.startHour < config.endHour) {
+      return localHour >= config.startHour && localHour < config.endHour;
+    }
+    // Midnight-crossing schedule (e.g. 20:00 to 04:00)
+    return localHour >= config.startHour || localHour < config.endHour;
   } catch {
     return true; // Fail-safe: if config cannot be parsed, treat as always on
   }
@@ -166,43 +173,43 @@ export async function hasAlreadyReplied(
 }
 
 /**
+ * Normalizes text uniformly for Malayalam (NFC, atomic chillu normalization, stripping ZWJ/ZWNJ)
+ * and Latin/Manglish case folding so typing variations match reliably.
+ */
+function normalizeTextForMatching(input: string): string {
+  return input
+    .normalize('NFC')
+    .replace(/\u0D23\u0D4D\u200D/g, '\u0D7A') // ണ്‍ -> ൺ
+    .replace(/\u0D28\u0D4D\u200D/g, '\u0D7B') // ന് -> ൻ
+    .replace(/\u0D30\u0D4D\u200D/g, '\u0D7C') // ര് -> ർ
+    .replace(/\u0D32\u0D4D\u200D/g, '\u0D7D') // ല് -> ൽ
+    .replace(/\u0D33\u0D4D\u200D/g, '\u0D7E') // ള് -> ൾ
+    .replace(/[\u200C\u200D]/g, '') // Strip remaining ZWNJ/ZWJ joiner variance
+    .toLowerCase();
+}
+
+/**
  * Evaluates a single keyword against text according to matchType.
- * Supports exact Unicode comparison for Malayalam and case-insensitive comparison for Latin.
+ * Handles Malayalam Unicode NFC + ZWJ/ZWNJ variants as well as Manglish and Latin case-folding.
  */
 export function matchSingleKeyword(
   text: string,
   kw: string,
   matchType: 'contains' | 'exact' | 'starts_with'
 ): boolean {
-  const trimmedKw = kw.trim();
-  if (trimmedKw.length === 0) return false;
+  const normKw = normalizeTextForMatching(kw).trim();
+  if (normKw.length === 0) return false;
 
-  const isMalayalam = /[\u0D00-\u0D7F]/.test(trimmedKw);
+  const normText = normalizeTextForMatching(text);
+  const normTrimmedText = normText.trim();
 
-  if (isMalayalam) {
-    // Exact Unicode comparison for Malayalam script (no accent or case modification)
-    const trimmedText = text.trim();
-    if (matchType === 'exact') {
-      return trimmedText === trimmedKw;
-    } else if (matchType === 'starts_with') {
-      return trimmedText.startsWith(trimmedKw);
-    } else {
-      return text.includes(trimmedKw);
-    }
-  } else {
-    // Case-insensitive comparison for Latin script
-    const lowerText = text.toLowerCase();
-    const lowerTrimmedText = text.trim().toLowerCase();
-    const lowerKw = trimmedKw.toLowerCase();
-
-    if (matchType === 'exact') {
-      return lowerTrimmedText === lowerKw;
-    } else if (matchType === 'starts_with') {
-      return lowerTrimmedText.startsWith(lowerKw);
-    } else {
-      return lowerText.includes(lowerKw);
-    }
+  if (matchType === 'exact') {
+    return normTrimmedText === normKw;
   }
+  if (matchType === 'starts_with') {
+    return normTrimmedText.startsWith(normKw);
+  }
+  return normText.includes(normKw);
 }
 
 /**
@@ -342,14 +349,26 @@ export async function evaluateAutomation(params: EvaluateAutomationParams): Prom
   if (automationMode === 'test') {
     let allowlist: string[] = [];
     try {
-      allowlist = (JSON.parse(settings?.allowlist_json || '[]') as string[]).map((n) =>
-        normalizePhoneNumber(String(n))
-      );
+      const rawList = JSON.parse(settings?.allowlist_json || '[]');
+      if (Array.isArray(rawList)) {
+        allowlist = rawList
+          .map((n) =>
+            channelType === 'instagram' || channelType === 'messenger'
+              ? String(n).trim()
+              : normalizePhoneNumber(String(n))
+          )
+          .filter((v) => v.length > 0);
+      }
     } catch {
       allowlist = [];
     }
 
-    if (allowlist.length === 0 || !allowlist.includes(normalizedFrom)) {
+    const senderKey =
+      channelType === 'instagram' || channelType === 'messenger'
+        ? normalizedFrom.trim()
+        : normalizePhoneNumber(normalizedFrom);
+
+    if (allowlist.length === 0 || !senderKey || !allowlist.includes(senderKey)) {
       return { shouldReply: false, reason: 'Recipient not in test allowlist (fail closed)' };
     }
   }

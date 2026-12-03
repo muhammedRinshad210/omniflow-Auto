@@ -1,438 +1,299 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { Api, ApiError, clearPassword } from '../api';
-import type { ChannelType, ChatMessage, ConversationListItem } from '../api';
-import { useAuth } from '../auth';
-import { careWindowHoursRemaining, clockTime, dayLabel, timeAgo, useInterval } from '../hooks';
-import {
-  IconAlert,
-  IconBot,
-  IconCheck,
-  IconCheckDouble,
-  IconChevronLeft,
-  IconClock,
-  IconInbox,
-  IconRefresh,
-  IconSend,
-  IconUserCheck
-} from '../icons';
-import { useToast } from '../toast';
-import { Avatar, BackButton, CHANNEL_LABEL, ChannelIcon, EmptyState, ErrorBanner, LoadingBlock, PageHeader } from '../ui';
+import { useEffect, useMemo, useState } from 'react';
+import { useInfiniteQuery } from '@tanstack/react-query';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Inbox as InboxIcon, Search } from 'lucide-react';
+import { Api, type ChannelType, type ConversationItem } from '../lib/api';
+import { useAdaptivePollInterval } from '../lib/notifications';
+import { SetupChecklistBanner } from '../components/SetupChecklistBanner';
+import { ChannelIcon, channelLabel } from '../components/ChannelIcon';
+import { Badge, Button, EmptyState, SkeletonRows } from '../components/ui';
+import { ConversationView } from './ConversationView';
 
-type HandoverFilter = 'all' | 'needs_human';
-
-function HandoverBadge({ state }: { state: ConversationListItem['handover_state'] }) {
-  if (state === 'human_requested') {
-    return (
-      <span className="badge badge-urgent">
-        <span className="pulse-dot" /> Needs human
-      </span>
-    );
-  }
-  if (state === 'human_assigned') {
-    return (
-      <span className="badge badge-primary">
-        <IconUserCheck /> Handled by staff
-      </span>
-    );
-  }
-  return (
-    <span className="badge badge-neutral">
-      <IconBot /> Auto mode
-    </span>
-  );
+function formatRelativeTime(iso: string): string {
+  const diffMin = Math.floor((Date.now() - Date.parse(iso)) / 60_000);
+  if (isNaN(diffMin) || diffMin < 1) return 'Just now';
+  if (diffMin < 60) return `${diffMin}m`;
+  const hrs = Math.floor(diffMin / 60);
+  if (hrs < 24) return `${hrs}h`;
+  return `${Math.floor(hrs / 24)}d`;
 }
 
-function Ticks({ status }: { status: ChatMessage['delivery_status'] }) {
-  if (status === 'simulated') return <span className="sim-chip">Simulated</span>;
-  if (status === 'pending') return <IconClock />;
-  if (status === 'failed') return <span className="failed-label">Failed</span>;
-  if (status === 'sent') return <IconCheckDouble className="tick-sent" />;
-  if (status === 'delivered') return <IconCheckDouble className="tick-sent" />;
-  if (status === 'read') return <IconCheckDouble className="tick-read" />;
-  return null;
-}
-
-export function Inbox() {
+export default function Inbox() {
   const { conversationId } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
-  const toast = useToast();
-  const { logout } = useAuth();
+  const pollMs = useAdaptivePollInterval();
 
-  const [conversations, setConversations] = useState<ConversationListItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [handoverFilter, setHandoverFilter] = useState<HandoverFilter>('all');
-  const [channelFilter, setChannelFilter] = useState<'all' | ChannelType>('all');
+  const initialFilter = searchParams.get('filter') === 'needs_human' ? 'needs_human' : 'all';
+  const [filter, setFilter] = useState<'all' | 'needs_human'>(initialFilter);
+  const [channel, setChannel] = useState<ChannelType | ''>('');
   const [search, setSearch] = useState('');
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [threadLoading, setThreadLoading] = useState(false);
-  const [replyText, setReplyText] = useState('');
-  const [sending, setSending] = useState(false);
-  const scrollRef = useRef<HTMLDivElement>(null);
-
-  const needsHumanCount = useMemo(
-    () => conversations.filter((c) => c.handover_state === 'human_requested').length,
-    [conversations]
-  );
-
-  const loadList = useCallback(async () => {
-    try {
-      const res = await Api.listConversations();
-      setConversations(res.conversations);
-      setError(null);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        clearPassword();
-        logout();
-        navigate('/login');
-        return;
-      }
-      setError(err instanceof ApiError ? err.message : 'Could not load conversations.');
-    } finally {
-      setLoading(false);
-    }
-  }, [logout, navigate]);
-
-  const loadThread = useCallback(async (id: string) => {
-    setThreadLoading(true);
-    try {
-      const res = await Api.listMessages(id);
-      setMessages(res.messages);
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Could not load messages.');
-    } finally {
-      setThreadLoading(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   useEffect(() => {
-    void loadList();
-  }, [loadList]);
+    const paramFilter = searchParams.get('filter');
+    if (paramFilter === 'needs_human') setFilter('needs_human');
+  }, [searchParams]);
 
-  useEffect(() => {
-    if (conversationId) {
-      void loadThread(conversationId);
-      const conv = conversations.find((c) => c.id === conversationId);
-      if (conv && conv.unread_count > 0) {
-        void Api.markRead(conversationId).then(() => loadList()).catch(() => undefined);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId]);
+  const {
+    data,
+    isLoading,
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage
+  } = useInfiniteQuery({
+    queryKey: ['conversations', filter, channel],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam }) =>
+      Api.listConversations({
+        filter,
+        channel,
+        cursor: pageParam,
+        limit: 25
+      }),
+    getNextPageParam: (lastPage) => (lastPage.hasMore ? lastPage.nextCursor : undefined),
+    refetchInterval: pollMs
+  });
 
-  useInterval(loadList, 20000);
-  useInterval(
-    () => {
-      if (conversationId) void loadThread(conversationId);
-    },
-    conversationId ? 15000 : null
-  );
-
-  // Auto-scroll to latest message
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, conversationId]);
-
-  const selected = conversations.find((c) => c.id === conversationId) || null;
-
-  const filtered = useMemo(() => {
-    let list = [...conversations];
-    if (handoverFilter === 'needs_human') list = list.filter((c) => c.handover_state === 'human_requested');
-    if (channelFilter !== 'all') list = list.filter((c) => c.channel_type === channelFilter);
-    if (search.trim()) {
-      const q = search.trim().toLowerCase();
-      list = list.filter(
-        (c) =>
-          (c.display_name || '').toLowerCase().includes(q) ||
-          (c.phone_number_masked || '').toLowerCase().includes(q) ||
-          (c.last_message_preview || '').toLowerCase().includes(q)
-      );
-    }
-    // Needs-human conversations float to the top of the queue
-    list.sort((a, b) => {
+  const conversations = useMemo(() => {
+    const all = data?.pages.flatMap((p) => p.conversations) || [];
+    // Sort human_requested to the top as specified in DESIGN_SYSTEM.md §5
+    const sorted = [...all].sort((a, b) => {
       const aUrgent = a.handover_state === 'human_requested' ? 1 : 0;
       const bUrgent = b.handover_state === 'human_requested' ? 1 : 0;
       if (aUrgent !== bUrgent) return bUrgent - aUrgent;
-      return (b.updated_at || '').localeCompare(a.updated_at || '');
+      return b.updated_at.localeCompare(a.updated_at);
     });
-    return list;
-  }, [conversations, handoverFilter, channelFilter, search]);
+    if (!search.trim()) return sorted;
+    const q = search.trim().toLowerCase();
+    return sorted.filter(
+      (c) =>
+        (c.display_name || '').toLowerCase().includes(q) ||
+        (c.phone_number_masked || '').toLowerCase().includes(q) ||
+        (c.last_message_preview || '').toLowerCase().includes(q)
+    );
+  }, [data, search]);
 
-  const send = async () => {
-    const text = replyText.trim();
-    if (!text || !conversationId || sending) return;
-    setSending(true);
-    try {
-      await Api.sendReply(conversationId, text);
-      setReplyText('');
-      await loadThread(conversationId);
-      await loadList();
-      toast.success('Reply sent');
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Could not send the reply.');
-    } finally {
-      setSending(false);
+  const needsHumanCount = data?.pages[0]?.counts?.needs_human ?? 0;
+
+  const activeConversation: ConversationItem | null = useMemo(() => {
+    if (conversationId) {
+      return conversations.find((c) => c.id === conversationId) || null;
     }
+    return conversations[0] || null;
+  }, [conversationId, conversations]);
+
+  const selectConversation = (id: string) => {
+    navigate(`/inbox/${id}`);
   };
 
-  const setHandover = async (state: 'bot' | 'human_requested' | 'human_assigned') => {
-    if (!conversationId) return;
-    try {
-      await Api.setHandover(conversationId, state);
-      await loadList();
-      toast.success(
-        state === 'bot' ? 'Automation resumed for this chat' : state === 'human_assigned' ? 'You are now handling this chat' : 'Human help requested'
-      );
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Could not change handover state.');
-    }
-  };
-
-  const careHours = selected ? careWindowHoursRemaining(selected.last_customer_message_at) : null;
-
-  const onComposerKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      void send();
-    }
-  };
-
-  /* ---------- Thread (used on desktop right pane and mobile full view) ---------- */
-  const thread = selected && (
-    <div className="thread-pane">
-      <div className="thread-head">
-        <BackButton onClick={() => navigate('/inbox')} />
-        <Avatar name={selected.display_name || selected.phone_number_masked || 'Customer'} seed={selected.id} miniChannel={selected.channel_type} />
-        <div className="thread-head-info">
-          <div className="thread-head-name">
-            {selected.display_name || selected.phone_number_masked || 'Customer'}
-          </div>
-          <div className="thread-head-sub">
-            {selected.phone_number_masked || CHANNEL_LABEL[selected.channel_type]} · via {selected.account_name}
-          </div>
-        </div>
-        <div className="thread-actions">
-          {selected.handover_state === 'bot' && (
-            <button className="btn btn-soft btn-sm" onClick={() => void setHandover('human_assigned')}>
-              <IconUserCheck /> Take over
-            </button>
-          )}
-          {selected.handover_state === 'human_requested' && (
-            <button className="btn btn-primary btn-sm" onClick={() => void setHandover('human_assigned')}>
-              <IconUserCheck /> Assign to me
-            </button>
-          )}
-          {selected.handover_state === 'human_assigned' && (
-            <button className="btn btn-soft btn-sm" onClick={() => void setHandover('bot')}>
-              <IconBot /> Return to auto mode
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="thread-messages" ref={scrollRef}>
-        {threadLoading && messages.length === 0 ? (
-          <LoadingBlock label="Loading messages…" />
-        ) : messages.length === 0 ? (
-          <div className="empty-state" style={{ padding: 24 }}>
-            <div className="empty-title">No messages yet</div>
-            <div className="empty-sub">Messages will appear here as customers reach out.</div>
-          </div>
-        ) : (
-          messages.map((m, idx) => {
-            const prev = messages[idx - 1];
-            const showDay = !prev || dayLabel(prev.created_at) !== dayLabel(m.created_at);
-            const out = m.direction === 'outbound';
-            const simulated = m.is_simulated === 1;
-            const senderLabel =
-              m.sender_type === 'customer' ? 'Customer' : m.sender_type === 'bot' ? 'OmniFlow auto-reply' : 'You (staff)';
-            return (
-              <div key={m.id}>
-                {showDay && <div className="day-divider">{dayLabel(m.created_at)}</div>}
-                <div className={`msg-row ${out ? 'out' : 'in'}`}>
-                  <div className="msg-sender">
-                    {m.sender_type === 'bot' ? <span className="role-tag">{senderLabel}</span> : senderLabel}
-                  </div>
-                  <div className={`bubble${simulated ? ' simulated' : ''}`}>{m.body || ''}</div>
-                  <div className="msg-meta">
-                    <span>{clockTime(m.created_at)}</span>
-                    {out && <Ticks status={m.delivery_status} />}
-                  </div>
-                  {m.delivery_status === 'failed' && m.error_message && (
-                    <div className="msg-error">
-                      <IconAlert width={12} height={12} style={{ verticalAlign: -2, marginRight: 4 }} />
-                      {m.error_message}
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })
-        )}
-      </div>
-
-      {careHours !== null ? (
-        <div className="care-banner open">
-          <IconCheck />
-          <span>24-hour care window open — about {Math.floor(careHours)}h remaining for free-form replies.</span>
-        </div>
-      ) : (
-        <div className="care-banner closed">
-          <IconAlert />
-          <span>
-            24-hour care window is closed. New customer messages will arrive, but Meta only allows approved template
-            messages until the customer writes again.
-          </span>
-        </div>
-      )}
-
-      <div className="composer">
-        <textarea
-          className="textarea"
-          placeholder="Type a reply as staff… (Enter to send, Shift+Enter for a new line)"
-          value={replyText}
-          onChange={(e) => setReplyText(e.target.value)}
-          onKeyDown={onComposerKey}
-          rows={1}
-          aria-label="Reply message"
-        />
-        <button className="send-btn" onClick={() => void send()} disabled={sending || !replyText.trim()} aria-label="Send reply">
-          {sending ? <span className="spinner spinner-sm" style={{ borderTopColor: '#fff', borderColor: 'rgba(255,255,255,0.4)' }} /> : <IconSend />}
-        </button>
-      </div>
-    </div>
-  );
+  // On mobile (< 768px), if :conversationId is selected, render full-screen thread
+  const showMobileThread = Boolean(conversationId && activeConversation);
 
   return (
-    <>
-      <PageHeader
-        title="Inbox"
-        subtitle="Customer conversations across all your channels."
-        actions={
-          <button className="btn btn-soft btn-sm" onClick={() => void loadList()}>
-            <IconRefresh /> Refresh
-          </button>
-        }
-      />
+    <div className="max-w-7xl mx-auto px-3 sm:px-6 pt-3 sm:pt-4 md:pb-4 md:h-full md:flex md:flex-col">
+      {!showMobileThread && <SetupChecklistBanner />}
 
-      {error && <ErrorBanner text={error} />}
-
-      <div className={`inbox-layout ${conversationId ? 'thread-open-mobile' : ''}`}>
-        <div className="inbox-list">
-          <div className="inbox-list-head">
-            <div className="filter-bar" style={{ marginBottom: 0 }}>
+      <div className="flex flex-col md:flex-row md:gap-4 items-stretch md:flex-1 md:min-h-0">
+        {/* Conversation List Pane (hidden on mobile when viewing a thread) */}
+        <section
+          aria-label="Conversations list"
+          className={`${
+            showMobileThread ? 'hidden md:flex' : 'flex'
+          } flex-col w-full md:w-[236px] lg:w-[340px] xl:w-[390px] shrink-0 md:h-full md:min-h-0`}
+        >
+          <div className="mb-3 space-y-2.5">
+            {/* Primary Handover Filter Pills (DESIGN_SYSTEM.md §5) */}
+            <div className="flex items-center gap-2 flex-wrap">
               <button
-                className={`filter-pill ${handoverFilter === 'all' ? 'active' : ''}`}
-                onClick={() => setHandoverFilter('all')}
+                type="button"
+                onClick={() => {
+                  setFilter('all');
+                  setSearchParams({});
+                }}
+                className={`min-h-[44px] px-4 py-2 rounded-badge text-sm font-semibold border transition-colors ${filter === 'all'
+                  ? 'bg-evergreen-primary text-white border-evergreen-primary'
+                  : 'bg-evergreen-card text-evergreen-text border-evergreen-border hover:bg-evergreen-surface'
+                  }`}
               >
                 All chats
               </button>
+
               <button
-                className={`filter-pill ${handoverFilter === 'needs_human' ? 'active' : ''}`}
-                onClick={() => setHandoverFilter('needs_human')}
+                type="button"
+                onClick={() => {
+                  setFilter('needs_human');
+                  setSearchParams({ filter: 'needs_human' });
+                }}
+                className={`min-h-[44px] px-4 py-2 rounded-badge text-sm font-semibold border transition-colors inline-flex items-center gap-2 ${filter === 'needs_human'
+                  ? 'bg-evergreen-primary text-white border-evergreen-primary'
+                  : 'bg-evergreen-card text-evergreen-text border-evergreen-border hover:bg-evergreen-surface'
+                  }`}
               >
-                Needs human
-                {needsHumanCount > 0 && <span className="pill-count">{needsHumanCount}</span>}
+                <span>Needs human</span>
+                <span className="px-2 py-0.5 rounded-badge text-xs font-bold bg-evergreen-urgent-bg text-evergreen-urgent-text border border-evergreen-urgent-border">
+                  {needsHumanCount}
+                </span>
               </button>
             </div>
-            <div className="filter-bar" style={{ marginBottom: 0 }}>
-              <div className="search-input">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round">
-                  <circle cx="11" cy="11" r="8" />
-                  <path d="m21 21-4.3-4.3" />
-                </svg>
-                <input
-                  className="input"
-                  placeholder="Search name or message…"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  aria-label="Search conversations"
-                />
-              </div>
-              <button className={`filter-pill ${channelFilter === 'all' ? 'active' : ''}`} onClick={() => setChannelFilter('all')}>
-                All
-              </button>
-              {(['whatsapp', 'instagram', 'messenger'] as ChannelType[]).map((ch) => (
+
+            {/* Channel filter chips with icons */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {(['', 'whatsapp', 'instagram', 'messenger'] as const).map((ch) => (
                 <button
-                  key={ch}
-                  className={`filter-pill ${channelFilter === ch ? 'active' : ''}`}
-                  onClick={() => setChannelFilter(ch)}
-                  title={CHANNEL_LABEL[ch]}
+                  key={ch || 'all'}
+                  type="button"
+                  onClick={() => setChannel(ch)}
+                  className={`min-h-[44px] shrink-0 px-3 py-2 rounded-badge text-xs font-semibold border inline-flex items-center gap-1.5 transition-colors ${
+                    channel === ch
+                      ? 'bg-evergreen-mint-light text-evergreen-text border-evergreen-primary'
+                      : 'bg-evergreen-card text-evergreen-text-muted border-evergreen-border hover:text-evergreen-text'
+                  }`}
                 >
-                  <ChannelIcon channel={ch} />
+                  <ChannelIcon channel={ch || 'all'} className="w-3.5 h-3.5" />
+                  <span>{ch ? channelLabel(ch) : 'All channels'}</span>
                 </button>
               ))}
             </div>
+
+            {/* Search */}
+            <div className="relative">
+              <Search
+                className="w-4 h-4 text-evergreen-text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <label htmlFor="inbox-search" className="sr-only">
+                Search conversations
+              </label>
+              <input
+                id="inbox-search"
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search conversations…"
+                className="w-full min-h-[44px] pl-10 pr-3.5 py-2 rounded-card bg-evergreen-card border-[1.5px] border-evergreen-border text-sm text-evergreen-text placeholder:text-evergreen-text-muted/70"
+              />
+            </div>
           </div>
 
-          <div className="inbox-list-scroll">
-            {loading ? (
-              <LoadingBlock label="Loading conversations…" />
-            ) : filtered.length === 0 ? (
+          {/* List */}
+          <div className="flex-1 overflow-y-auto space-y-2 pb-4">
+            {isLoading ? (
+              <SkeletonRows count={5} />
+            ) : conversations.length === 0 ? (
               <EmptyState
-                icon={<IconInbox />}
-                title={conversations.length === 0 ? 'Your inbox is calm' : 'No chats match this filter'}
-                sub={
-                  conversations.length === 0
-                    ? 'Once a customer messages one of your connected channels, the conversation appears here.'
-                    : 'Try a different search, channel or handover filter.'
+                icon={<InboxIcon className="w-6 h-6" />}
+                title={filter === 'needs_human' ? 'No chats waiting for a person' : 'Your inbox is quiet'}
+                description={
+                  filter === 'needs_human'
+                    ? 'When a customer asks for human help, their chat will appear here right away.'
+                    : 'Customer messages from WhatsApp, Instagram, and Messenger will show up here.'
                 }
               />
             ) : (
-              filtered.map((c) => (
-                <button
-                  key={c.id}
-                  className={`conv-item ${c.id === conversationId ? 'selected' : ''}`}
-                  onClick={() => navigate(`/inbox/${c.id}`)}
-                >
-                  <Avatar name={c.display_name || c.phone_number_masked || 'Customer'} seed={c.id} miniChannel={c.channel_type} />
-                  <div className="list-row-body">
-                    <div className="row-title">
-                      {c.display_name || c.phone_number_masked || 'Customer'}
-                      {c.handover_state === 'human_requested' && <span className="pulse-dot" />}
-                    </div>
-                    <div className="row-sub">{c.last_message_preview || 'No message preview'}</div>
+              <>
+                {conversations.map((conv) => {
+                  const isActive = activeConversation?.id === conv.id;
+                  const needsHuman = conv.handover_state === 'human_requested';
+                  return (
+                    <button
+                      key={conv.id}
+                      type="button"
+                      onClick={() => selectConversation(conv.id)}
+                      className={`w-full text-left p-3.5 rounded-card border transition-colors flex items-start gap-3 ${isActive
+                        ? 'bg-evergreen-mint-light/60 border-evergreen-primary shadow-mist-sm'
+                        : 'bg-evergreen-card border-evergreen-border hover:bg-evergreen-surface/60'
+                        }`}
+                    >
+                      <div className="relative shrink-0 mt-0.5">
+                        <div className="w-10 h-10 rounded-full bg-evergreen-surface border border-evergreen-border flex items-center justify-center font-bold text-sm text-evergreen-primary dark:text-evergreen-mint">
+                          {(conv.display_name || conv.phone_number_masked || 'C').slice(0, 1).toUpperCase()}
+                        </div>
+                        <span className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-evergreen-card border border-evergreen-border flex items-center justify-center">
+                          <ChannelIcon channel={conv.channel_type} className="w-3 h-3" />
+                        </span>
+                      </div>
+
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-sm truncate flex items-center gap-1.5">
+                            {needsHuman && (
+                              <span
+                                className="w-2.5 h-2.5 rounded-full bg-[#E08A3C] animate-pulse shrink-0"
+                                title="Needs human help"
+                              />
+                            )}
+                            <span className="truncate">
+                              {conv.display_name || conv.phone_number_masked || 'Customer'}
+                            </span>
+                          </span>
+                          <span className="text-xs text-evergreen-text-muted shrink-0">
+                            {formatRelativeTime(conv.updated_at)}
+                          </span>
+                        </div>
+
+                        <p className="text-xs text-evergreen-text-muted truncate mt-0.5 chat-bubble-text">
+                          {conv.last_message_preview || 'New conversation'}
+                        </p>
+
+                        <div className="mt-1.5 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            {needsHuman && <Badge variant="urgent">Needs human</Badge>}
+                            {conv.handover_state === 'human_assigned' && (
+                              <Badge variant="primary">With staff</Badge>
+                            )}
+                          </div>
+                          {conv.unread_count > 0 && (
+                            <span
+                              aria-label={`${conv.unread_count} unread messages`}
+                              className="min-w-[20px] h-5 px-1.5 rounded-badge bg-evergreen-primary text-white text-[11px] font-bold inline-flex items-center justify-center"
+                            >
+                              {conv.unread_count}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+
+                {hasNextPage && (
+                  <div className="pt-2 flex justify-center">
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      loading={isFetchingNextPage}
+                      onClick={() => void fetchNextPage()}
+                    >
+                      Load more chats
+                    </Button>
                   </div>
-                  <div className="row-side">
-                    <span className="row-time">{timeAgo(c.updated_at)}</span>
-                    {c.unread_count > 0 ? <span className="unread-pill">{c.unread_count}</span> : <HandoverBadge state={c.handover_state} />}
-                  </div>
-                </button>
-              ))
+                )}
+              </>
             )}
           </div>
-        </div>
+        </section>
 
-        <div className={conversationId ? '' : 'hidden-mobile'}>
-          {selected ? (
-            thread
+        {/* Right / Full-Screen Conversation Pane */}
+        <section
+          aria-label="Active conversation"
+          className={`${showMobileThread ? 'block fixed inset-0 z-40 bg-evergreen-bg' : 'hidden md:block flex-1 min-w-0 md:h-full'}`}
+        >
+          {activeConversation ? (
+            <ConversationView
+              conversation={activeConversation}
+              onBack={() => navigate('/inbox')}
+            />
           ) : (
-            <div className="thread-pane" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              <div className="empty-state">
-                <span className="empty-icon">
-                  <IconInbox />
-                </span>
-                <div className="empty-title">Select a conversation</div>
-                <div className="empty-sub">Pick a chat from the list to read messages and reply as staff.</div>
-                <button className="btn btn-ghost btn-sm back-btn" onClick={() => navigate('/inbox')}>
-                  <IconChevronLeft /> Back to list
-                </button>
-              </div>
+            <div className="h-full flex items-center justify-center">
+              <EmptyState
+                icon={<InboxIcon className="w-6 h-6" />}
+                title="Select a chat"
+                description="Choose any conversation on the left to read messages and reply."
+              />
             </div>
           )}
-        </div>
+        </section>
       </div>
-
-      <style>{`
-        @media (max-width: 899.5px) {
-          .inbox-layout.thread-open-mobile .inbox-list { display: none; }
-          .inbox-layout:not(.thread-open-mobile) .thread-pane { display: none; }
-        }
-      `}</style>
-    </>
+    </div>
   );
 }

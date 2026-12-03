@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { D1Database } from '@cloudflare/workers-types';
 import { honoApp } from '../apps/api/src/index.ts';
+import { hashPassphrase, hashSessionToken } from '../apps/api/src/services/crypto.ts';
 
 function createTestD1(db: DatabaseSync): D1Database {
   return {
@@ -45,15 +46,15 @@ function createTestD1(db: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
-const ADMIN_PASSWORD = 'test-admin-pass-123';
 const ENCRYPTION_KEY = Buffer.from(new Uint8Array(32).fill(7)).toString('base64');
+const LOOKUP_HASH_SECRET = 'a'.repeat(64);
+const SESSION_TOKEN = 'test_session_token_for_admin_routes_001';
 
 function adminEnv(db: DatabaseSync, overrides: Record<string, any> = {}) {
   return {
     DB: createTestD1(db),
-    ADMIN_PASSWORD: ADMIN_PASSWORD,
     ENCRYPTION_KEY: ENCRYPTION_KEY,
-    LOOKUP_HASH_SECRET: 'a'.repeat(64),
+    LOOKUP_HASH_SECRET,
     ...overrides
   };
 }
@@ -65,7 +66,12 @@ async function get(path: string, db: DatabaseSync, envOverrides: Record<string, 
 async function send(path: string, method: string, body: any, db: DatabaseSync, headers: Record<string, string> = {}) {
   const init: any = {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-Admin-Password': ADMIN_PASSWORD, ...headers }
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: `omniflow_session=${SESSION_TOKEN}`,
+      'X-OmniFlow-CSRF': '1',
+      ...headers
+    }
   };
   if (method !== 'GET' && body !== null && body !== undefined) {
     init.body = JSON.stringify(body);
@@ -76,13 +82,27 @@ async function send(path: string, method: string, body: any, db: DatabaseSync, h
 describe('Admin API Tests (Dashboard Backend)', () => {
   let db: DatabaseSync;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     db = new DatabaseSync(':memory:');
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0001_initial_schema.sql'), 'utf-8'));
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0002_tenant_settings.sql'), 'utf-8'));
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0003_automation_settings.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0004_auth_sessions.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0005_app_credentials.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0006_channel_and_inbox_columns.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0007_channels_human_agent_and_idempotency.sql'), 'utf-8'));
 
     db.prepare("INSERT INTO tenants (id, name, slug) VALUES ('ten_admin', 'Admin Tenant', 'admin-t')").run();
+    const pwHash = await hashPassphrase('owner-passphrase-123');
+    db.prepare(`
+      INSERT INTO users (id, tenant_id, email, name, role, password_hash)
+      VALUES ('usr_owner', 'ten_admin', 'owner@test.local', 'Owner', 'owner', ?)
+    `).run(pwHash);
+    const tokenHash = await hashSessionToken(SESSION_TOKEN, LOOKUP_HASH_SECRET);
+    db.prepare(`
+      INSERT INTO sessions (id, tenant_id, user_id, token_hash, expires_at)
+      VALUES ('ses_1', 'ten_admin', 'usr_owner', ?, '2099-01-01T00:00:00.000Z')
+    `).run(tokenHash);
     db.prepare(`
       INSERT INTO tenant_settings (tenant_id, automation_mode, dry_run, allowlist_json, default_language, handover_timeout_minutes, business_hours_json)
       VALUES ('ten_admin', 'test', 1, '["919999888877"]', 'ml', 30, '{"startHour":9,"endHour":18,"timezone":"Asia/Kolkata"}')
@@ -106,23 +126,23 @@ describe('Admin API Tests (Dashboard Backend)', () => {
   });
 
   describe('Authentication Guard (Fail-Closed)', () => {
-    test('Returns 503 when ADMIN_PASSWORD secret is not configured', async () => {
-      const res = await get('/api/v1/admin/session', db, { ADMIN_PASSWORD: undefined as any });
+    test('Returns 503 when LOOKUP_HASH_SECRET is not configured', async () => {
+      const res = await get('/api/v1/admin/session', db, { LOOKUP_HASH_SECRET: undefined as any });
       assert.equal(res.status, 503);
     });
 
-    test('Returns 401 when password header is missing', async () => {
+    test('Returns 401 when session cookie is missing', async () => {
       const res = await get('/api/v1/admin/session', db);
       assert.equal(res.status, 401);
     });
 
-    test('Returns 401 when password is wrong', async () => {
-      const res = await get('/api/v1/admin/session', db, {}, { 'X-Admin-Password': 'wrong-pass' });
+    test('Returns 401 when session token is invalid', async () => {
+      const res = await get('/api/v1/admin/session', db, {}, { Cookie: 'omniflow_session=invalid_token' });
       assert.equal(res.status, 401);
     });
 
-    test('Returns 200 with correct password', async () => {
-      const res = await get('/api/v1/admin/session', db, {}, { 'X-Admin-Password': ADMIN_PASSWORD });
+    test('Returns 200 with valid session cookie', async () => {
+      const res = await get('/api/v1/admin/session', db, {}, { Cookie: `omniflow_session=${SESSION_TOKEN}` });
       assert.equal(res.status, 200);
       const body: any = await res.json();
       assert.equal(body.ok, true);

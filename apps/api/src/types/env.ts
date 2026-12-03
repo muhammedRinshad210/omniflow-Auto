@@ -26,6 +26,25 @@ export interface Env {
   META_APP_SECRET?: string;
   META_WEBHOOK_VERIFY_TOKEN?: string;
 
-  // Dashboard admin access (single shared password for the pilot)
+  // Dashboard admin access (legacy pilot secret; superseded by first-run owner setup)
   ADMIN_PASSWORD?: string;
 }
+
+export interface AuthUser {
+  id: string;
+  tenantId: string;
+  email: string;
+  name: string;
+  role: 'owner' | 'staff';
+}
+
+export interface AppVariables {
+  tenantId: string;
+  user: AuthUser;
+  sessionId: string;
+}
+
+export type AppHonoEnv = {
+  Bindings: Env;
+  Variables: AppVariables;
+};

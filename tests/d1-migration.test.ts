@@ -4,25 +4,28 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-describe('OmniFlow D1 Migration v1, v2 & v3 Integrity Tests', () => {
+describe('OmniFlow D1 Migration v1-v6 Integrity Tests', () => {
   const db = new DatabaseSync(':memory:');
-  const migration1Path = join(process.cwd(), 'migrations', '0001_initial_schema.sql');
-  const migration2Path = join(process.cwd(), 'migrations', '0002_tenant_settings.sql');
-  const migration3Path = join(process.cwd(), 'migrations', '0003_automation_settings.sql');
+  const migrationFiles = [
+    '0001_initial_schema.sql',
+    '0002_tenant_settings.sql',
+    '0003_automation_settings.sql',
+    '0004_auth_sessions.sql',
+    '0005_app_credentials.sql',
+    '0006_channel_and_inbox_columns.sql',
+    '0007_channels_human_agent_and_idempotency.sql'
+  ];
 
-  const migration1Sql = readFileSync(migration1Path, 'utf-8');
-  const migration2Sql = readFileSync(migration2Path, 'utf-8');
-  const migration3Sql = readFileSync(migration3Path, 'utf-8');
-
-  test('Migration 0001, 0002 & 0003 execute cleanly without syntax errors', () => {
+  test('Migrations 0001 through 0006 execute cleanly without syntax errors', () => {
     assert.doesNotThrow(() => {
-      db.exec(migration1Sql);
-      db.exec(migration2Sql);
-      db.exec(migration3Sql);
+      for (const file of migrationFiles) {
+        const sql = readFileSync(join(process.cwd(), 'migrations', file), 'utf-8');
+        db.exec(sql);
+      }
     });
   });
 
-  test('All foundational tables exist including tenant_settings', () => {
+  test('All foundational and dashboard tables exist', () => {
     const expectedTables = [
       'tenants',
       'tenant_settings',
@@ -31,7 +34,11 @@ describe('OmniFlow D1 Migration v1, v2 & v3 Integrity Tests', () => {
       'conversations',
       'messages',
       'webhook_events',
-      'automation_rules'
+      'automation_rules',
+      'users',
+      'sessions',
+      'login_attempts',
+      'app_credentials'
     ];
 
     const tables = db.prepare(

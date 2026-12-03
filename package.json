@@ -11,13 +11,18 @@
   "scripts": {
     "dev": "npm --workspace=apps/api run dev",
     "build": "npm run --workspaces --if-present build",
-    "test": "node --experimental-strip-types --test tests/d1-migration.test.ts tests/health.test.ts tests/crypto.test.ts tests/meta-client.test.ts tests/whatsapp-webhook.test.ts tests/whatsapp-reply.test.ts tests/tenant-isolation.test.ts tests/scheduled.test.ts tests/automation.test.ts tests/admin-routes.test.ts tests/admin-phase3.test.ts tests/messaging-webhooks.test.ts",
+    "test": "node --experimental-strip-types --test tests/d1-migration.test.ts tests/health.test.ts tests/crypto.test.ts tests/meta-client.test.ts tests/whatsapp-webhook.test.ts tests/whatsapp-reply.test.ts tests/tenant-isolation.test.ts tests/scheduled.test.ts tests/automation.test.ts tests/admin-routes.test.ts tests/admin-phase3.test.ts tests/messaging-webhooks.test.ts tests/auth.test.ts tests/credentials-webhooks.test.ts tests/v1-dashboard-api.test.ts tests/adapters-and-replies.test.ts tests/audit-security-correctness.test.ts",
     "lint": "npm run --workspaces --if-present lint",
     "smoke": "node --experimental-strip-types scripts/smoke-webhook.ts",
     "d1:migrate:local": "wrangler d1 migrations apply omniflow-db --local --config apps/api/wrangler.jsonc",
     "d1:migrate:remote": "wrangler d1 migrations apply omniflow-db --remote --config apps/api/wrangler.jsonc",
     "seed:local": "node --experimental-strip-types scripts/seed.ts --local",
-    "seed:remote": "node --experimental-strip-types scripts/seed.ts --remote"
+    "seed:remote": "node --experimental-strip-types scripts/seed.ts --remote",
+    "seed:demo": "node --experimental-strip-types scripts/seed-demo.ts",
+    "deploy:client": "node scripts/deploy-client.mjs",
+    "backup:d1": "node scripts/backup-d1.mjs",
+    "emergency:off": "node scripts/emergency-off.mjs",
+    "reset:owner": "node scripts/reset-owner.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250214.0",

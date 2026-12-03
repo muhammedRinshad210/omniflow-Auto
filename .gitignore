@@ -11,6 +11,9 @@ yarn-error.log*
 .dev.vars
 wrangler.json.local
 wrangler.toml.local
+apps/api/wrangler.client.jsonc
+.omniflow-recovery.txt
+backups/
 
 # Build outputs
 dist/

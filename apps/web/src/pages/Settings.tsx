@@ -1,379 +1,613 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Api, ApiError } from '../api';
-import type { BusinessHours, TenantSettings } from '../api';
-import { useAuth } from '../auth';
-import { IconCheck, IconSettings, IconZapOff } from '../icons';
-import { useToast } from '../toast';
-import { ErrorBanner, LoadingBlock, PageHeader } from '../ui';
+import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  LogOut,
+  Moon,
+  PauseCircle,
+  ShieldAlert,
+  Sun,
+  Trash2,
+  UserPlus,
+  Volume2,
+  VolumeX
+} from 'lucide-react';
+import { Api, ApiError } from '../lib/api';
+import { useAuth } from '../lib/auth';
+import { useTheme } from '../lib/theme';
+import { getSoundAlertsEnabled, setSoundAlertsEnabled } from '../lib/notifications';
+import { Badge, Button, Dialog, SkeletonRows, Switch } from '../components/ui';
+import { useToast } from '../components/Toast';
 
-interface SettingsForm {
-  automation_mode: 'off' | 'test' | 'live';
-  dry_run: boolean;
-  allowlist: string[];
-  default_language: 'en' | 'ml';
-  handover_timeout_minutes: number | null;
-  businessHours: BusinessHours | null;
-  businessHoursOn: boolean;
+function formatUsageLabel(label: 'plenty' | 'getting full' | 'almost full'): {
+  text: string;
+  variant: 'success' | 'urgent' | 'danger';
+} {
+  if (label === 'almost full') return { text: 'Almost full', variant: 'danger' };
+  if (label === 'getting full') return { text: 'Getting full', variant: 'urgent' };
+  return { text: 'Plenty left', variant: 'success' };
 }
 
-function toForm(s: TenantSettings): SettingsForm {
-  let allowlist: string[] = [];
-  try {
-    const parsed = JSON.parse(s.allowlist_json || '[]');
-    if (Array.isArray(parsed)) allowlist = parsed.filter((v) => typeof v === 'string');
-  } catch {
-    /* keep empty */
-  }
-  let bh: BusinessHours | null = null;
-  if (s.business_hours_json) {
-    try {
-      const parsed = JSON.parse(s.business_hours_json);
-      if (parsed && typeof parsed === 'object') {
-        bh = {
-          startHour: Number(parsed.startHour ?? 9),
-          endHour: Number(parsed.endHour ?? 18),
-          timezone: typeof parsed.timezone === 'string' ? parsed.timezone : 'Asia/Kolkata'
-        };
-      }
-    } catch {
-      /* keep null */
-    }
-  }
-  return {
-    automation_mode: s.automation_mode || 'off',
-    dry_run: s.dry_run === 1,
-    allowlist,
-    default_language: s.default_language === 'en' ? 'en' : 'ml',
-    handover_timeout_minutes: s.handover_timeout_minutes ?? null,
-    businessHours: bh ?? { startHour: 9, endHour: 18, timezone: 'Asia/Kolkata' },
-    businessHoursOn: bh !== null
-  };
-}
+export default function SettingsPage() {
+  const { user, tenant, logout } = useAuth();
+  const isOwner = user?.role === 'owner';
+  const { choice, setChoice } = useTheme();
+  const { showToast } = useToast();
+  const queryClient = useQueryClient();
 
-const HANDOVER_OPTIONS: Array<{ value: number | null; label: string }> = [
-  { value: null, label: 'Never auto-resume (I resume manually)' },
-  { value: 15, label: 'After 15 minutes' },
-  { value: 30, label: 'After 30 minutes' },
-  { value: 60, label: 'After 1 hour' },
-  { value: 120, label: 'After 2 hours' },
-  { value: 240, label: 'After 4 hours' },
-  { value: 720, label: 'After 12 hours' },
-  { value: 1440, label: 'After 24 hours' }
-];
+  const [soundEnabled, setSoundEnabled] = useState(getSoundAlertsEnabled);
+  const [liveConfirmOpen, setLiveConfirmOpen] = useState(false);
 
-export function Settings() {
-  const { logout, appName } = useAuth();
-  const toast = useToast();
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState<SettingsForm | null>(null);
-  const [allowlistDraft, setAllowlistDraft] = useState('');
+  // Automation state
+  const [mode, setMode] = useState<'off' | 'test' | 'live'>('test');
+  const [defaultLang, setDefaultLang] = useState<'en' | 'ml'>('ml');
+  const [timeoutMinutes, setTimeoutMinutes] = useState<number>(30);
+  const [humanAgentTag, setHumanAgentTag] = useState<boolean>(false);
+  const [allowlist, setAllowlist] = useState<string[]>([]);
+  const [allowInput, setAllowInput] = useState('');
+  const [businessHours, setBusinessHours] = useState<{
+    startHour: number;
+    endHour: number;
+    timezone: string;
+  }>({ startHour: 9, endHour: 20, timezone: 'Asia/Kolkata' });
 
-  const set = <K extends keyof SettingsForm>(key: K, value: SettingsForm[K]) => {
-    setForm((f) => (f ? { ...f, [key]: value } : f));
-  };
+  // Staff creation state
+  const [staffName, setStaffName] = useState('');
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffPassphrase, setStaffPassphrase] = useState('');
 
-  const load = useCallback(async () => {
-    try {
-      const res = await Api.getSettings();
-      if (res.settings) {
-        const f = toForm(res.settings);
-        setForm(f);
-        setAllowlistDraft(f.allowlist.join('\n'));
-      } else {
-        // No settings row yet — present safe defaults; the first save creates it
-        setForm({
-          automation_mode: 'off',
-          dry_run: true,
-          allowlist: [],
-          default_language: 'ml',
-          handover_timeout_minutes: 30,
-          businessHours: { startHour: 9, endHour: 18, timezone: 'Asia/Kolkata' },
-          businessHoursOn: false
-        });
-        setAllowlistDraft('');
-      }
-      setError(null);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        logout();
-        return;
-      }
-      setError(err instanceof ApiError ? err.message : 'Could not load settings.');
-    } finally {
-      setLoading(false);
-    }
-  }, [logout]);
+  const settingsQuery = useQuery({
+    queryKey: ['automation-settings'],
+    queryFn: () => Api.getAutomationSettings()
+  });
+
+  const usageQuery = useQuery({
+    queryKey: ['usage'],
+    queryFn: () => Api.getUsage(),
+    enabled: isOwner
+  });
+
+  const usersQuery = useQuery({
+    queryKey: ['staff-users'],
+    queryFn: () => Api.listUsers(),
+    enabled: isOwner
+  });
 
   useEffect(() => {
-    void load();
-  }, [load]);
-
-  const save = async () => {
-    if (!form || saving) return;
-    setSaving(true);
+    const s = settingsQuery.data?.settings;
+    if (!s) return;
+    setMode(s.automation_mode);
+    setDefaultLang(s.default_language || 'ml');
+    setTimeoutMinutes(s.handover_timeout_minutes ?? 30);
+    setHumanAgentTag(s.human_agent_tag_enabled === 1);
     try {
-      const allowlist = allowlistDraft
-        .split(/[\n,]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-      const payload = {
-        automation_mode: form.automation_mode,
-        dry_run: form.dry_run ? 1 : 0,
-        allowlist_json: allowlist,
-        default_language: form.default_language,
-        handover_timeout_minutes: form.handover_timeout_minutes,
-        business_hours_json: form.businessHoursOn
-          ? {
-              startHour: Number(form.businessHours!.startHour),
-              endHour: Number(form.businessHours!.endHour),
-              timezone: form.businessHours!.timezone || 'Asia/Kolkata'
-            }
-          : null
-      };
-      await Api.putSettings(payload);
-      toast.success('Settings saved');
-      await load();
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : 'Could not save settings.');
-    } finally {
-      setSaving(false);
+      const parsed = JSON.parse(s.allowlist_json || '[]');
+      setAllowlist(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      setAllowlist([]);
     }
-  };
+    try {
+      if (s.business_hours_json) {
+        const bh = JSON.parse(s.business_hours_json);
+        setBusinessHours({
+          startHour: typeof bh.startHour === 'number' ? bh.startHour : 9,
+          endHour: typeof bh.endHour === 'number' ? bh.endHour : 20,
+          timezone: typeof bh.timezone === 'string' ? bh.timezone : 'Asia/Kolkata'
+        });
+      }
+    } catch {
+      /* keep default */
+    }
+  }, [settingsQuery.data]);
 
-  if (loading) return <LoadingBlock />;
+  const saveSettingsMutation = useMutation({
+    mutationFn: (override?: { automation_mode?: 'off' | 'test' | 'live'; dry_run?: number }) =>
+      Api.putAutomationSettings({
+        automation_mode: override?.automation_mode ?? mode,
+        dry_run: override?.dry_run ?? (mode === 'live' ? 0 : 1),
+        allowlist_json: allowlist,
+        default_language: defaultLang,
+        handover_timeout_minutes: timeoutMinutes,
+        business_hours_json: businessHours,
+        human_agent_tag_enabled: humanAgentTag ? 1 : 0
+      }),
+    onSuccess: (res) => {
+      setMode(res.settings.automation_mode);
+      queryClient.invalidateQueries({ queryKey: ['automation-settings'] });
+      queryClient.invalidateQueries({ queryKey: ['setup-status'] });
+      showToast('success', 'Settings saved.');
+    },
+    onError: (err) => {
+      showToast('error', err instanceof ApiError ? err.message : 'Could not save settings.');
+    }
+  });
+
+  const createStaffMutation = useMutation({
+    mutationFn: () =>
+      Api.createStaff({
+        name: staffName.trim(),
+        email: staffEmail.trim(),
+        passphrase: staffPassphrase
+      }),
+    onSuccess: () => {
+      setStaffName('');
+      setStaffEmail('');
+      setStaffPassphrase('');
+      queryClient.invalidateQueries({ queryKey: ['staff-users'] });
+      showToast('success', 'Team member account created.');
+    },
+    onError: (err) => {
+      showToast('error', err instanceof ApiError ? err.message : 'Could not add team member.');
+    }
+  });
+
+  const deleteStaffMutation = useMutation({
+    mutationFn: (id: string) => Api.deleteStaff(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['staff-users'] });
+      showToast('success', 'Team member removed.');
+    },
+    onError: (err) => {
+      showToast('error', err instanceof ApiError ? err.message : 'Could not remove team member.');
+    }
+  });
+
+  function addAllowlistNumber() {
+    const val = allowInput.trim();
+    if (!val) return;
+    setAllowlist((prev) => Array.from(new Set([...prev, val])));
+    setAllowInput('');
+  }
+
+  function handleModeClick(next: 'off' | 'test' | 'live') {
+    if (!isOwner) return;
+    if (next === 'live' && mode !== 'live') {
+      setLiveConfirmOpen(true);
+      return;
+    }
+    setMode(next);
+    saveSettingsMutation.mutate({ automation_mode: next, dry_run: next === 'live' ? 0 : 1 });
+  }
 
   return (
-    <>
-      <PageHeader
-        title="Settings"
-        subtitle="Automation safety, business hours and handover behaviour."
-        actions={
-          <button className="btn btn-primary btn-sm" onClick={() => void save()} disabled={saving || !form}>
-            {saving ? <span className="spinner spinner-sm" style={{ borderTopColor: '#fff', borderColor: 'rgba(255,255,255,0.4)' }} /> : <IconCheck />}
-            Save all
-          </button>
-        }
-      />
+    <div className="h-full overflow-y-auto px-4 md:px-6 py-5 max-w-4xl mx-auto space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-evergreen-text">Settings</h1>
+          <p className="text-sm text-evergreen-text-muted mt-1">
+            {tenant?.name || 'Workspace'} • Signed in as {user?.name} ({user?.role})
+          </p>
+        </div>
 
-      {error && <ErrorBanner text={error} />}
+        <Button variant="soft" onClick={() => void logout()}>
+          <LogOut className="w-4 h-4" />
+          Sign out
+        </Button>
+      </div>
 
-      {form && (
-        <>
-          <div className="card mb-16">
-            <h2 className="section-title">Automation status</h2>
-            <p className="section-hint">
-              Controls whether OmniFlow auto-replies to customer messages. This switch applies to every connected
-              channel.
-            </p>
-            <div className="mode-grid">
-              <button
-                type="button"
-                className={`mode-card ${form.automation_mode === 'off' ? 'selected' : ''}`}
-                onClick={() => set('automation_mode', 'off')}
-              >
-                <span className="mode-name"><span className="mode-dot off" /> Off</span>
-                <span className="mode-desc">Messages are stored in the inbox, but no automatic replies are sent.</span>
-              </button>
-              <button
-                type="button"
-                className={`mode-card ${form.automation_mode === 'test' ? 'selected' : ''}`}
-                onClick={() => {
-                  set('automation_mode', 'test');
-                  set('dry_run', true);
-                }}
-              >
-                <span className="mode-name"><span className="mode-dot test" /> Test</span>
-                <span className="mode-desc">Replies are simulated in the inbox — no real message ever reaches a customer. Safe for trying rules.</span>
-              </button>
-              <button
-                type="button"
-                className={`mode-card ${form.automation_mode === 'live' ? 'selected' : ''}`}
-                onClick={() => {
-                  set('automation_mode', 'live');
-                  set('dry_run', false);
-                }}
-              >
-                <span className="mode-name"><span className="mode-dot live" /> Live</span>
-                <span className="mode-desc">Real replies are delivered to customers. Verify your rules in Test mode first.</span>
-              </button>
+      {/* Appearance & Alerts (Available to both Owner and Staff) */}
+      <section className="bg-evergreen-card border border-evergreen-border rounded-card p-5 shadow-mist-sm space-y-4">
+        <h2 className="text-lg font-bold text-evergreen-text">Personal preferences</h2>
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-1">
+          <div>
+            <div className="text-sm font-semibold text-evergreen-text">Theme</div>
+            <div className="text-xs text-evergreen-text-muted">
+              Choose Evergreen Mist (light), Evergreen Night (dark), or match your device.
             </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {(
+              [
+                { id: 'system', label: 'Auto' },
+                { id: 'light', label: 'Light', icon: Sun },
+                { id: 'dark', label: 'Dark', icon: Moon }
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setChoice(opt.id)}
+                className={`min-h-[44px] px-3.5 py-2 rounded-card text-xs font-semibold border inline-flex items-center gap-1.5 ${
+                  choice === opt.id
+                    ? 'bg-evergreen-primary text-white border-evergreen-primary'
+                    : 'bg-evergreen-surface text-evergreen-text border-evergreen-border hover:bg-evergreen-mint-light'
+                }`}
+              >
+                {'icon' in opt && <opt.icon className="w-3.5 h-3.5" />}
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
-            <div className="settings-row mt-16">
-              <div className="sr-body">
-                <div className="sr-title">Dry run (never send real messages)</div>
-                <div className="sr-desc">
-                  Extra safety brake — when enabled, every automated and staff reply is logged as “Simulated” in the
-                  inbox instead of being delivered. Recommended until you have verified Meta webhooks and the test
-                  number end-to-end.
-                </div>
+        <div className="flex items-center justify-between gap-3 pt-3 border-t border-evergreen-border">
+          <div className="flex items-start gap-2.5">
+            {soundEnabled ? (
+              <Volume2 className="w-5 h-5 text-evergreen-primary dark:text-evergreen-mint mt-0.5" />
+            ) : (
+              <VolumeX className="w-5 h-5 text-evergreen-text-muted mt-0.5" />
+            )}
+            <div>
+              <div className="text-sm font-semibold text-evergreen-text">
+                Soft chime for new human requests
               </div>
-              <div className="sr-control">
-                <label className="switch">
-                  <input type="checkbox" checked={form.dry_run} onChange={(e) => set('dry_run', e.target.checked)} />
-                  <span className="switch-track" />
-                </label>
-              </div>
-            </div>
-
-            <div className="settings-row">
-              <div className="sr-body">
-                <div className="sr-title">Test-mode recipients</div>
-                <div className="sr-desc">
-                  Phone numbers (one per line, digits only, e.g. 919876543210) that receive replies while in Test mode.
-                  Leave empty to simulate replies only in the inbox.
-                </div>
-                <textarea
-                  className="textarea mono"
-                  style={{ marginTop: 10, minHeight: 72 }}
-                  value={allowlistDraft}
-                  onChange={(e) => setAllowlistDraft(e.target.value)}
-                  placeholder={'919876543210\n919812345678'}
-                />
-              </div>
-            </div>
-
-            <div className="settings-row">
-              <div className="sr-body">
-                <div className="sr-title">Preferred language</div>
-                <div className="sr-desc">Used when a rule has only one language configured.</div>
-              </div>
-              <div className="sr-control">
-                <select
-                  className="select inline-select"
-                  value={form.default_language}
-                  onChange={(e) => set('default_language', e.target.value === 'en' ? 'en' : 'ml')}
-                >
-                  <option value="ml">Malayalam</option>
-                  <option value="en">English</option>
-                </select>
+              <div className="text-xs text-evergreen-text-muted">
+                Plays a gentle bell when the number of customers waiting for help increases.
               </div>
             </div>
           </div>
+          <Switch
+            checked={soundEnabled}
+            label="Toggle soft chime for new human requests"
+            onChange={(next) => {
+              setSoundEnabled(next);
+              setSoundAlertsEnabled(next);
+            }}
+          />
+        </div>
+      </section>
 
-          <div className="card mb-16">
-            <h2 className="section-title">Business hours</h2>
-            <p className="section-hint">
-              Outside these hours, keyword auto-replies pause and the fallback “we will get back to you” behaviour
-              applies. Times use the timezone you set.
-            </p>
-
-            <div className="settings-row">
-              <div className="sr-body">
-                <div className="sr-title">Limit auto-replies to business hours</div>
-                <div className="sr-desc">When off, rules fire around the clock.</div>
+      {/* Owner Controls */}
+      {isOwner ? (
+        <>
+          {/* Emergency Pause + Automation Mode */}
+          <section className="bg-evergreen-card border border-evergreen-border rounded-card p-5 shadow-mist-sm space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-evergreen-text">Automatic reply mode</h2>
+                <p className="text-xs text-evergreen-text-muted mt-0.5">
+                  Control whether OmniFlow replies automatically, runs in safe test mode, or pauses.
+                </p>
               </div>
-              <div className="sr-control">
-                <label className="switch">
-                  <input type="checkbox" checked={form.businessHoursOn} onChange={(e) => set('businessHoursOn', e.target.checked)} />
-                  <span className="switch-track" />
-                </label>
-              </div>
+              <Button
+                variant="danger"
+                loading={saveSettingsMutation.isPending && mode !== 'off'}
+                onClick={() => handleModeClick('off')}
+                disabled={mode === 'off'}
+              >
+                <PauseCircle className="w-4 h-4" />
+                Pause all automatic replies
+              </Button>
             </div>
 
-            {form.businessHoursOn && (
-              <div className="hours-grid">
-                <div className="field">
-                  <label className="label">Starts at</label>
-                  <select
-                    className="select"
-                    value={form.businessHours!.startHour}
-                    onChange={(e) =>
-                      set('businessHours', { ...form.businessHours!, startHour: Number(e.target.value) })
-                    }
-                  >
-                    {Array.from({ length: 24 }, (_, h) => (
-                      <option key={h} value={h}>
-                        {String(h).padStart(2, '0')}:00
-                      </option>
-                    ))}
-                  </select>
+            {settingsQuery.isLoading ? (
+              <SkeletonRows count={2} />
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {(
+                    [
+                      {
+                        id: 'off',
+                        title: 'Paused (Off)',
+                        desc: 'No automatic replies are sent. Humans handle all chats.'
+                      },
+                      {
+                        id: 'test',
+                        title: 'Test mode',
+                        desc: 'Safely test replies with your team numbers before going live.'
+                      },
+                      {
+                        id: 'live',
+                        title: 'Live',
+                        desc: 'Active automatic replies respond to all incoming customers.'
+                      }
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleModeClick(item.id)}
+                      className={`text-left p-3.5 rounded-card border transition-colors min-h-[84px] ${
+                        mode === item.id
+                          ? 'bg-evergreen-mint-light border-evergreen-primary shadow-mist-sm'
+                          : 'bg-evergreen-surface border-evergreen-border hover:bg-evergreen-mint-light/40'
+                      }`}
+                    >
+                      <div className="font-bold text-sm text-evergreen-text">{item.title}</div>
+                      <div className="text-xs text-evergreen-text-muted mt-1">{item.desc}</div>
+                    </button>
+                  ))}
                 </div>
-                <div className="field">
-                  <label className="label">Ends at</label>
-                  <select
-                    className="select"
-                    value={form.businessHours!.endHour}
-                    onChange={(e) => set('businessHours', { ...form.businessHours!, endHour: Number(e.target.value) })}
+
+                {/* Test mode allowlist */}
+                <div className="pt-2 border-t border-evergreen-border space-y-2.5">
+                  <label
+                    htmlFor="allowlist-input"
+                    className="block text-sm font-semibold text-evergreen-text"
                   >
-                    {Array.from({ length: 24 }, (_, h) => (
-                      <option key={h} value={h + 1}>
-                        {String(h + 1).padStart(2, '0')}:00
-                      </option>
-                    ))}
-                  </select>
+                    Approved test numbers / IDs
+                  </label>
+                  <p className="text-xs text-evergreen-text-muted">
+                    While in Test mode, only messages from these numbers or IDs trigger live test
+                    replies.
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      id="allowlist-input"
+                      type="text"
+                      value={allowInput}
+                      onChange={(e) => setAllowInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addAllowlistNumber();
+                        }
+                      }}
+                      placeholder="e.g. +919876543210"
+                      className="flex-1 min-h-[44px] px-3.5 py-2 rounded-card border border-evergreen-border bg-evergreen-surface text-sm text-evergreen-text"
+                    />
+                    <Button variant="soft" onClick={addAllowlistNumber}>
+                      Add
+                    </Button>
+                  </div>
+                  {allowlist.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {allowlist.map((num) => (
+                        <span
+                          key={num}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-evergreen-surface border border-evergreen-border text-evergreen-text"
+                        >
+                          {num}
+                          <button
+                            type="button"
+                            aria-label={`Remove ${num}`}
+                            onClick={() => setAllowlist((prev) => prev.filter((x) => x !== num))}
+                            className="min-w-[44px] min-h-[44px] -my-2.5 -mr-2 inline-flex items-center justify-center hover:text-evergreen-danger font-bold"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div className="field">
-                  <label className="label">Timezone</label>
-                  <input
-                    className="input mono"
-                    value={form.businessHours!.timezone || ''}
-                    onChange={(e) => set('businessHours', { ...form.businessHours!, timezone: e.target.value })}
-                    placeholder="Asia/Kolkata"
+
+                {/* Language + Timeout + 7-day human tag */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-evergreen-border">
+                  <div>
+                    <label
+                      htmlFor="default-lang"
+                      className="block text-xs font-semibold text-evergreen-text-muted mb-1"
+                    >
+                      Default reply language
+                    </label>
+                    <select
+                      id="default-lang"
+                      value={defaultLang}
+                      onChange={(e) => setDefaultLang(e.target.value as 'en' | 'ml')}
+                      className="w-full min-h-[44px] px-3 py-2 rounded-card border border-evergreen-border bg-evergreen-surface text-sm text-evergreen-text"
+                    >
+                      <option value="ml">Malayalam first (with English fallback)</option>
+                      <option value="en">English first (with Malayalam fallback)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="handover-timeout"
+                      className="block text-xs font-semibold text-evergreen-text-muted mb-1"
+                    >
+                      Return to automatic replies after (minutes)
+                    </label>
+                    <input
+                      id="handover-timeout"
+                      type="number"
+                      min={5}
+                      max={1440}
+                      value={timeoutMinutes}
+                      onChange={(e) => setTimeoutMinutes(Number(e.target.value) || 30)}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-card border border-evergreen-border bg-evergreen-surface text-sm text-evergreen-text"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2 border-t border-evergreen-border">
+                  <div>
+                    <div className="text-sm font-semibold text-evergreen-text">
+                      7-day human support extension (Instagram &amp; Messenger)
+                    </div>
+                    <div className="text-xs text-evergreen-text-muted">
+                      Allows human staff to reply up to 7 days after a customer messages on
+                      Instagram or Messenger. Requires Meta App Review approval on your Meta app.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={humanAgentTag}
+                    label="Toggle 7-day human support extension"
+                    onChange={setHumanAgentTag}
                   />
-                  <div className="field-hint">IANA name — Kerala uses Asia/Kolkata.</div>
                 </div>
+
+                <div>
+                  <Button
+                    loading={saveSettingsMutation.isPending}
+                    onClick={() => saveSettingsMutation.mutate(undefined)}
+                  >
+                    Save automation settings
+                  </Button>
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Staff Accounts */}
+          <section className="bg-evergreen-card border border-evergreen-border rounded-card p-5 shadow-mist-sm space-y-4">
+            <div>
+              <h2 className="text-lg font-bold text-evergreen-text">Team accounts</h2>
+              <p className="text-xs text-evergreen-text-muted mt-0.5">
+                Staff members can answer customer chats and view customers, without changing
+                channels or workspace settings.
+              </p>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                createStaffMutation.mutate();
+              }}
+              className="grid grid-cols-1 sm:grid-cols-4 gap-2.5"
+            >
+              <input
+                type="text"
+                required
+                value={staffName}
+                onChange={(e) => setStaffName(e.target.value)}
+                placeholder="Name"
+                aria-label="Staff name"
+                className="min-h-[44px] px-3 py-2 rounded-card border border-evergreen-border bg-evergreen-surface text-sm text-evergreen-text"
+              />
+              <input
+                type="email"
+                required
+                value={staffEmail}
+                onChange={(e) => setStaffEmail(e.target.value)}
+                placeholder="Email"
+                aria-label="Staff email"
+                className="min-h-[44px] px-3 py-2 rounded-card border border-evergreen-border bg-evergreen-surface text-sm text-evergreen-text"
+              />
+              <input
+                type="password"
+                required
+                minLength={10}
+                value={staffPassphrase}
+                onChange={(e) => setStaffPassphrase(e.target.value)}
+                placeholder="Passphrase (10+ chars)"
+                aria-label="Staff passphrase"
+                className="min-h-[44px] px-3 py-2 rounded-card border border-evergreen-border bg-evergreen-surface text-sm text-evergreen-text"
+              />
+              <Button
+                type="submit"
+                loading={createStaffMutation.isPending}
+                disabled={!staffName.trim() || !staffEmail.trim() || staffPassphrase.length < 10}
+              >
+                <UserPlus className="w-4 h-4" />
+                Add staff
+              </Button>
+            </form>
+
+            {usersQuery.isLoading ? (
+              <SkeletonRows count={2} />
+            ) : (
+              <div className="space-y-2">
+                {(usersQuery.data?.users || []).map((member) => (
+                  <div
+                    key={member.id}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-card bg-evergreen-surface border border-evergreen-border"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-bold text-evergreen-text truncate">
+                        {member.name}
+                      </div>
+                      <div className="text-xs text-evergreen-text-muted truncate">
+                        {member.email}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Badge variant={member.role === 'owner' ? 'primary' : 'neutral'}>
+                        {member.role === 'owner' ? 'Owner' : 'Staff'}
+                      </Badge>
+                      {member.role !== 'owner' && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          aria-label={`Remove ${member.name}`}
+                          onClick={() => deleteStaffMutation.mutate(member.id)}
+                          className="text-evergreen-danger hover:bg-evergreen-danger-bg"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
-          </div>
+          </section>
 
-          <div className="card mb-16">
-            <h2 className="section-title">Human handover</h2>
-            <p className="section-hint">
-              When a customer asks for a person, automation pauses for that chat. Staff replies mark the chat as
-              handled.
-            </p>
-            <div className="settings-row">
-              <div className="sr-body">
-                <div className="sr-title">Resume automation automatically</div>
-                <div className="sr-desc">
-                  If nobody sends a staff message within this time, the bot takes over the chat again. Keep this on so
-                  customers are never left unanswered if staff forgets to return a chat.
-                </div>
-              </div>
-              <div className="sr-control">
-                <select
-                  className="select inline-select"
-                  value={form.handover_timeout_minutes === null ? 'never' : String(form.handover_timeout_minutes)}
-                  onChange={(e) =>
-                    set('handover_timeout_minutes', e.target.value === 'never' ? null : Number(e.target.value))
+          {/* Daily Capacity / Usage */}
+          <section className="bg-evergreen-card border border-evergreen-border rounded-card p-5 shadow-mist-sm space-y-4">
+            <div>
+              <h2 className="text-lg font-bold text-evergreen-text">Plan capacity</h2>
+              <p className="text-xs text-evergreen-text-muted mt-0.5">
+                Current headroom for daily activity and message storage.
+              </p>
+            </div>
+
+            {usageQuery.isLoading ? (
+              <SkeletonRows count={1} />
+            ) : usageQuery.data ? (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {[
+                  {
+                    title: 'Daily activity',
+                    detail: `${usageQuery.data.requests.estimateToday.toLocaleString()} / ${usageQuery.data.requests.dailyLimit.toLocaleString()}`,
+                    meta: formatUsageLabel(usageQuery.data.requests.label)
+                  },
+                  {
+                    title: 'Saved updates today',
+                    detail: `${usageQuery.data.writes.estimateToday.toLocaleString()} / ${usageQuery.data.writes.dailyLimit.toLocaleString()}`,
+                    meta: formatUsageLabel(usageQuery.data.writes.label)
+                  },
+                  {
+                    title: 'Message storage',
+                    detail: `${usageQuery.data.storage.megabytes.toFixed(1)} MB / ${usageQuery.data.storage.limitMegabytes} MB`,
+                    meta: formatUsageLabel(usageQuery.data.storage.label)
                   }
-                >
-                  {HANDOVER_OPTIONS.map((o) => (
-                    <option key={String(o.value)} value={o.value === null ? 'never' : String(o.value)}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
+                ].map((card) => (
+                  <div
+                    key={card.title}
+                    className="rounded-card bg-evergreen-surface border border-evergreen-border p-3.5 space-y-1.5"
+                  >
+                    <div className="text-xs font-semibold text-evergreen-text-muted">
+                      {card.title}
+                    </div>
+                    <div className="text-sm font-bold text-evergreen-text">{card.detail}</div>
+                    <Badge variant={card.meta.variant}>{card.meta.text}</Badge>
+                  </div>
+                ))}
               </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <h2 className="section-title">About this deployment</h2>
-            <div className="settings-row">
-              <div className="sr-body">
-                <div className="sr-title">{appName}</div>
-                <div className="sr-desc">
-                  Single-tenant deployment — your data lives in your own Cloudflare D1 database. Secrets are stored as
-                  encrypted Cloudflare Worker secrets; channel tokens are AES-256-GCM encrypted inside the database.
-                </div>
-              </div>
-              <div className="sr-control">
-                <span className="badge badge-primary"><IconSettings /> Pilot v0.1</span>
-              </div>
-            </div>
-            <div className="info-banner" style={{ marginBottom: 0 }}>
-              <IconZapOff width={18} height={18} />
-              <span>
-                Emergency stop: switch Automation status to <strong>Off</strong> above and press Save — no automatic
-                replies will be sent, while messages keep flowing into the inbox.
-              </span>
-            </div>
-          </div>
+            ) : null}
+          </section>
         </>
+      ) : (
+        <div className="bg-evergreen-card border border-evergreen-border rounded-card p-5 text-sm text-evergreen-text-muted">
+          You are signed in with a Staff account. Only the workspace owner can change automatic
+          reply modes, team accounts, or channels.
+        </div>
       )}
-    </>
+
+      {/* Confirm Live Mode Dialog */}
+      <Dialog
+        open={liveConfirmOpen}
+        onClose={() => setLiveConfirmOpen(false)}
+        title="Switch automatic replies to Live?"
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="flex items-start gap-2.5 text-sm text-evergreen-text-muted">
+            <ShieldAlert className="w-5 h-5 text-evergreen-urgent-text shrink-0 mt-0.5" />
+            <p>
+              In Live mode, active automatic replies will be sent immediately to real customers on
+              your connected channels. Make sure your rules and business hours look right first.
+            </p>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setLiveConfirmOpen(false)}>
+              Stay in Test mode
+            </Button>
+            <Button
+              onClick={() => {
+                setLiveConfirmOpen(false);
+                setMode('live');
+                saveSettingsMutation.mutate({ automation_mode: 'live', dry_run: 0 });
+              }}
+            >
+              Turn Live mode on
+            </Button>
+          </div>
+        </div>
+      </Dialog>
+    </div>
   );
 }

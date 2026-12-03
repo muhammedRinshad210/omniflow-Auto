@@ -152,7 +152,27 @@ The database schema (`migrations/0001_initial_schema.sql`) implements 7 lean tab
 ### 7. `automation_rules`
 - Fast trigger-action evaluation table.
 - Indexed by `(tenant_id, is_active, priority DESC)`.
-- Triggers support keyword lists (Malayalam and English JSON array: `["rate", "price", "വില", "ചിലവ്"]`).
+- Triggers support keyword lists (Malayalam and English JSON array: `["rate", "price", "വില", "ചിലവ്"]` or `{ "keywords": [...], "match": "contains|exact|starts_with" }`).
+
+### 8. `users`, `sessions`, and `login_attempts` (`0004_auth_sessions.sql`)
+- `users`: Single `owner` (enforced via `UNIQUE` partial index `WHERE role = 'owner'`) plus optional `staff` accounts created by the owner. Passphrases (min 10 chars) are stored as `pbkdf2_sha256$<iterations>$<hex_salt>$<hex_hash>`.
+- `sessions`: Stores only a keyed HMAC-SHA256 (`LOOKUP_HASH_SECRET`) of a 256-bit random cookie token (`omniflow_session`), with 14-day sliding `expires_at`.
+- `login_attempts`: Fail-closed rate limiting keyed by `(tenant_id, ip_hash)` (keyed HMAC of client IP). Blocks login for 15 minutes (`429`) after 5 failed attempts.
+
+### 9. `app_credentials` (`0005_app_credentials.sql`)
+- Stores app-level Meta credentials shared across WhatsApp, Instagram, and Messenger per tenant: `meta_app_id`, `encrypted_app_secret` (AES-256-GCM), and `webhook_verify_token` (32 random chars, editable).
+- Webhooks read `app_credentials` for the default tenant before HMAC/challenge verification, caching decrypted values in module memory for **60 seconds** to protect the D1 read and CPU budgets, with Worker env (`META_APP_SECRET`, `META_WEBHOOK_VERIFY_TOKEN`) as fallback.
+
+### 10. Channel Diagnostics & Inbox Indexes (`0006_channel_and_inbox_columns.sql`)
+- Extends `channel_connections` with `waba_id`, `display_name`, `display_phone_number`, `token_expires_at`, `last_checked_at`, `last_error_plain`, and `webhook_last_received_at`.
+- Adds partial/composite indexes `idx_conversations_unread_nonzero` (O(1) unread counts), `idx_conversations_needs_human`, `idx_contacts_display_name`, `idx_messages_tenant_created`, and `idx_webhook_events_tenant_created`.
+
+### 11. Multi-Channel Adapters, `HUMAN_AGENT` Tag & Idempotency (`0007_channels_human_agent_and_idempotency.sql`)
+- Extends `channel_connections` with `login_type` (`'instagram_login' | 'facebook_login'`, default `'instagram_login'`) and nullable `page_id` (required when Instagram uses Facebook Login, sending via `graph.facebook.com/{version}/{page_id}/messages`, while Instagram Login sends via `graph.instagram.com/{version}/{ig_user_id}/messages`).
+- Extends `tenant_settings` with `human_agent_tag_enabled` (`0 | 1`, default `0`). When enabled, staff replies on Instagram (`tag: 'HUMAN_AGENT'`) and Messenger (`messaging_type: 'MESSAGE_TAG', tag: 'HUMAN_AGENT'`) are permitted between 24 hours and 7 days (**requires Meta App Review approval for the Human Agent feature**). Replies older than 7 days are always blocked.
+- Extends `messages` with `client_request_id` + unique index `idx_messages_client_request_id` on `(tenant_id, conversation_id, client_request_id)` for idempotent staff replies.
+- All three channels implement `ChannelAdapter` (`packages/shared/src/types.ts`) and share a single unified ingestion/dispatch pipeline (`apps/api/src/services/webhookPipeline.ts`).
+- Messenger webhooks are mounted canonically at `/api/v1/webhooks/messenger` (with `/api/v1/webhooks/facebook` kept as a backward-compatible alias) and send via `POST /{page_id}/messages`. Messenger `delivery.mids[]`, `read.watermark`, and `postback` (using `title || payload` with dedupe key `postback:{senderId}:{timestamp}:{title || payload}`) are normalized into the shared pipeline with debounced status writes.
 
 ---
 
@@ -196,12 +216,38 @@ In a single-tenant deployment where each client has their own Cloudflare Worker 
 | **Google OAuth 2.0 (OpenID Connect)** | User clicks "Sign in with Google". Worker verifies the ID token or exchanges code with Google OAuth endpoint. | **~1.5 ms CPU** (JWT signature check or tokeninfo fetch) | **High (15–30 minutes)**: Requires the client (or deployer) to create a Google Cloud Console project, configure the OAuth Consent Screen, create OAuth 2.0 Client Credentials, and configure authorized redirect URIs. Overly complex for a small retail shop or clinic. | Secondary option for enterprise/advanced clients. |
 | **Cloudflare Zero Trust Access** | Cloudflare edge intercepts requests to `/*` and forces authentication via Email PIN or IdP before hitting the Worker. | **0 ms CPU** (Handled entirely before Worker execution) | **Medium-High (10–20 minutes)**: Requires setting up a Cloudflare Zero Trust organization, adding an Access Application, configuring policies, and requires a custom domain (does not work cleanly on pure `*.workers.dev`). | Excellent optional upgrade if the client already has a custom domain on Cloudflare. |
 
-### Conclusion for Phase 3:
-OmniFlow will implement **Email Magic Link / One-Time Passcode (OTP)** as the default out-of-the-box authentication mechanism. It requires zero cloud developer console setup, executes in < 0.5 ms of CPU time, and works out-of-the-box on both `*.workers.dev` and custom domains.
+### Implemented Dashboard Authentication Architecture
+OmniFlow uses **Passphrase + HttpOnly Session Cookie** authentication (`0004_auth_sessions.sql`) so zero external email provider or third-party OAuth console is required after deploy:
+- **First-Run Owner Setup**: If no `owner` exists in `users`, `POST /api/v1/auth/setup` creates the workspace tenant (if missing) and single owner account with a passphrase (minimum 10 characters). Once an owner exists, `/api/v1/auth/setup` is locked out by middleware.
+- **PBKDF2-SHA256 Tuning & CPU Measurement**: Passphrases use native `crypto.subtle.deriveBits` (`PBKDF2`, `SHA-256`, 16-byte random salt, **10,000 iterations**). Benchmarked locally on Node/BoringSSL Web Crypto:
+  - `100,000` iterations: ~25.0 ms CPU (exceeds the 10 ms Workers Free Tier CPU limit)
+  - `50,000` iterations: ~12.5 ms CPU (exceeds the 10 ms limit)
+  - `25,000` iterations: ~6.2 ms CPU (tight margin)
+  - **`10,000` iterations: ~2.7–3.1 ms CPU** (fits well inside the 10 ms limit with ~7 ms headroom for JSON, D1, and HMAC operations, paired with min-10-char passphrases and D1 rate limiting).
+- **Session & CSRF**: 256-bit random token in `omniflow_session` cookie (`HttpOnly; Secure; SameSite=Lax; Max-Age=1209600`, 14-day sliding expiry); only its keyed HMAC-SHA256 (`LOOKUP_HASH_SECRET`) is stored in `sessions`. All authenticated `POST`/`PUT`/`PATCH`/`DELETE` requests require `X-OmniFlow-CSRF` plus `Origin`/`Referer` same-origin validation.
+- **Role-Based Access**: `owner` has full access; `staff` can access Inbox, Conversations, Customers, Rules read/dry-test, Setup status, and Usage, and receives `403` on channels, Meta app credentials, automation settings, rule mutations, and user management.
 
 ---
 
-## 7. Webhook Event Data Retention & Purge Architecture
+## 7. Dashboard & Webhook REST API Surface (`/api/v1/*`)
+
+Every `/api/v1/*` route (except `/api/v1/auth/setup` when no owner exists, `/api/v1/auth/login`, `/api/v1/webhooks/*`, and `/health`) requires a valid session cookie and injects `tenantId`.
+
+| Group | Endpoints | Access |
+| :--- | :--- | :--- |
+| **Auth** | `GET/POST /api/v1/auth/setup`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`, `GET/POST /api/v1/auth/users`, `DELETE /api/v1/auth/users/:id` | Public (setup-once & login) / Authenticated / Owner (`users`) |
+| **Settings** | `GET/PUT /api/v1/settings/meta-app`, `POST /api/v1/settings/meta-app/verify-token`, `GET/PUT /api/v1/settings/automation` | Owner only |
+| **Channels** | `GET/POST /api/v1/channels`, `PUT/DELETE /api/v1/channels/:id`, `POST /api/v1/channels/:id/test`, `GET /api/v1/channels/:id/templates` | Owner only (`GET /templates`: Authenticated) |
+| **Setup** | `GET /api/v1/setup/status` | Authenticated |
+| **Inbox** | `GET /api/v1/conversations?filter=all\|needs_human\|unread&channel=&cursor=`, `GET /api/v1/conversations/:id/messages?before=`, `POST /api/v1/conversations/:id/messages` (idempotent), `POST /api/v1/conversations/:id/reply`, `POST /api/v1/conversations/:id/send-template`, `POST /api/v1/conversations/:id/handover/resolve`, `POST /api/v1/conversations/:id/handover/assign`, `POST /api/v1/conversations/:id/read` | Authenticated (`owner` & `staff`) |
+| **Customers** | `GET /api/v1/customers?q=&channel=&limit=&offset=` | Authenticated (`owner` & `staff`) |
+| **Rules** | `GET /api/v1/rules`, `POST/PUT/DELETE /api/v1/rules/:id`, `POST /api/v1/rules/test` | `GET` & `/test`: Authenticated; mutations: Owner only |
+| **Usage** | `GET /api/v1/usage` | Authenticated |
+| **Webhooks** | `GET/POST /api/v1/webhooks/whatsapp`, `GET/POST /api/v1/webhooks/instagram`, `GET/POST /api/v1/webhooks/messenger` (+ `/facebook` alias) | Meta Verify Token / HMAC-SHA256 |
+
+---
+
+## 8. Webhook Event Data Retention & Purge Architecture
 
 To guarantee the D1 database stays within its 500 MB free storage limit and prevent PII accumulation:
 1. **Retention Expiration Timestamp**: Every event row written to `webhook_events` calculates `retention_expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+14 days')`.

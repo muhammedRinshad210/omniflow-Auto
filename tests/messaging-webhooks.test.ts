@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { D1Database } from '@cloudflare/workers-types';
 import { honoApp } from '../apps/api/src/index.ts';
+import { clearAppCredentialsCache } from '../apps/api/src/services/credentials.ts';
 
 function createTestD1(db: DatabaseSync): D1Database {
   return {
@@ -78,10 +79,15 @@ describe('Facebook & Instagram Messaging Webhook Tests', () => {
   let db: DatabaseSync;
 
   beforeEach(() => {
+    clearAppCredentialsCache();
     db = new DatabaseSync(':memory:');
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0001_initial_schema.sql'), 'utf-8'));
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0002_tenant_settings.sql'), 'utf-8'));
     db.exec(readFileSync(join(process.cwd(), 'migrations', '0003_automation_settings.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0004_auth_sessions.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0005_app_credentials.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0006_channel_and_inbox_columns.sql'), 'utf-8'));
+    db.exec(readFileSync(join(process.cwd(), 'migrations', '0007_channels_human_agent_and_idempotency.sql'), 'utf-8'));
 
     db.prepare("INSERT INTO tenants (id, name, slug) VALUES ('ten_msg', 'Messaging Tenant', 'msg-t')").run();
     db.prepare(`
